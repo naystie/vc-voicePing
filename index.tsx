@@ -119,6 +119,7 @@ export default definePlugin({
             checkConnection();
         },
         VOICE_CHANNEL_SELECT({ channelId }) {
+            badSince = 0;
             if (channelId == null) reset();
         }
     },
@@ -129,6 +130,7 @@ export default definePlugin({
     renderPopoutButton: (Button: ComponentType<any>, props?: { closePopout?(): void; }) =>
         <PopoutButton Button={Button} closePopout={props?.closePopout} />,
 
-    renderUserPing: (props?: { user?: User; isOverlay?: boolean; }) =>
-        props?.user && !props.isOverlay && <UserPing userId={props.user.id} />
+    // rows in a collapsed category are only overlapping avatars
+    renderUserPing: (props?: { user?: User; isOverlay?: boolean; collapsed?: boolean; }) =>
+        props?.user && !props.isOverlay && !props.collapsed && <UserPing userId={props.user.id} />
 });

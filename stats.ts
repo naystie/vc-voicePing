@@ -17,6 +17,12 @@ export interface Point {
     value: number;
 }
 
+interface Sample {
+    time: number;
+    good: number;
+    bad: number;
+}
+
 export interface Peer {
     id: string;
     ping?: number;
@@ -38,7 +44,7 @@ const empty = (): Snapshot => ({ connected: false, peers: new Map() });
 let snapshot = empty();
 const listeners = new Set<() => void>();
 
-const windows = new Map<string, { time: number; values: number[]; }[]>();
+const windows = new Map<string, Sample[]>();
 const histories = new Map<string, Point[]>();
 let touched = new Set<string>();
 
@@ -60,17 +66,18 @@ export function reset() {
     if (snapshot.connected) publish(empty());
 }
 
-// counters restart with a new connection, so start over when one goes down
-function growth(key: string, values: number[], now: number) {
+// counters restart with a new connection, so start over when the good one goes down
+function recent(key: string, now: number, good = 0, bad = 0) {
     touched.add(key);
 
     let ring = windows.get(key);
-    if (!ring || values.some((value, i) => value < ring!.at(-1)!.values[i])) windows.set(key, ring = []);
+    if (!ring || good < ring.at(-1)!.good) windows.set(key, ring = []);
 
-    ring.push({ time: now, values });
+    ring.push({ time: now, good, bad });
     while (ring.length > 2 && now - ring[1].time >= WINDOW) ring.shift();
 
-    return ring.length > 1 ? values.map((value, i) => value - ring![0].values[i]) : undefined;
+    // a late packet takes its loss back
+    return { good: good - ring[0].good, bad: Math.max(0, bad - ring[0].bad) };
 }
 
 function history(key: string, value: number | undefined, now: number) {
@@ -85,33 +92,27 @@ function history(key: string, value: number | undefined, now: number) {
     return points;
 }
 
-const percent = (part: number, whole: number, min: number) => whole >= min ? part / whole * 100 : undefined;
+const percent = (good: number, bad: number, min: number) => good + bad >= min ? bad / (good + bad) * 100 : undefined;
 
-function readLoss(key: string, streams: any[], now: number) {
-    let lost = 0, received = 0;
-    for (const stream of streams) {
-        lost += stream.packetsLost ?? 0;
-        received += stream.packetsReceived ?? 0;
-    }
+// half a second of audio or less says nothing
+const lossRate = (good: number, bad: number) => percent(good, bad, 25);
 
-    const delta = growth(key, [lost, received], now);
-    // half a second of audio or less says nothing
-    return delta && percent(delta[0], delta[0] + delta[1], 25);
-}
-
-function readPeer(id: string, streams: any[] = [], ping: number | undefined, now: number): Peer {
+function readPeer(id: string, audio: any, ping: number | undefined, heard: { good: number; bad: number; }, now: number): Peer {
     const peer: Peer = {
         id,
         ping: ping == null ? undefined : Math.round(ping),
         pings: history(id, ping, now)
     };
 
-    const audio = streams.find(stream => stream.type === "audio");
     if (!audio) return peer;
 
-    const delta = growth(`choppy:${id}`, [audio.decodingPLC ?? 0, audio.decodingNormal ?? 0], now);
-    peer.choppy = delta && percent(delta[0], delta[0] + delta[1], 50);
-    peer.loss = readLoss(`loss:${id}`, streams, now);
+    const packets = recent(`loss:${id}`, now, audio.packetsReceived, audio.packetsLost);
+    heard.good += packets.good;
+    heard.bad += packets.bad;
+    peer.loss = lossRate(packets.good, packets.bad);
+
+    const frames = recent(`choppy:${id}`, now, audio.decodingNormal, audio.decodingPLC);
+    peer.choppy = percent(frames.good, frames.bad, 50);
     peer.jitter = audio.jitter;
     peer.delay = audio.delayEstimate;
 
@@ -127,16 +128,20 @@ export function update(connections: { context: string; stats: any; }[]) {
     const inbound: Record<string, any[]> = stats.rtp?.inbound ?? {};
     const rtts = new Map<string, number>();
     for (const report of stats.transport?.receiverReports ?? []) {
-        if (report.id != null) rtts.set(report.id, report.rtt);
+        // people watching your camera have a second report without a ping, 0 means not measured yet
+        if (report.rtt) rtts.set(report.id, report.rtt);
     }
 
     touched = new Set();
-    const next: Snapshot = { connected: true, lossIn: readLoss("in", Object.values(inbound).flat(), now), peers: new Map() };
+    const heard = { good: 0, bad: 0 };
+    const next: Snapshot = { connected: true, peers: new Map() };
 
     for (const id of new Set([me, ...rtts.keys(), ...Object.keys(inbound)])) {
-        next.peers.set(id, readPeer(id, inbound[id], id === me ? RTCConnectionStore.getLastPing() : rtts.get(id), now));
+        const audio = inbound[id]?.find(stream => stream.type === "audio");
+        next.peers.set(id, readPeer(id, audio, id === me ? RTCConnectionStore.getLastPing() : rtts.get(id), heard, now));
     }
 
+    next.lossIn = lossRate(heard.good, heard.bad);
     next.peers.get(me)!.loss = RTCConnectionStore.getOutboundLossRate() ?? undefined;
 
     for (const key of windows.keys()) if (!touched.has(key)) windows.delete(key);
